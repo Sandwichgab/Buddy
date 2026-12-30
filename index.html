@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Buddy App</title>
+<style>
+  :root { --bg:#0a0e1c; --card:#161d33; --line:#2b3557; --text:#f2f5ff; --dim:#9aa6c9; --eye:#78e6ff; --amber:#ffbe46; --bad:#ff8c9f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui, sans-serif; }
+  main { max-width:460px; margin:0 auto; padding:calc(24px + env(safe-area-inset-top)) 16px calc(48px + env(safe-area-inset-bottom)); }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:24px; }
+  h1 { font-size:22px; margin:0; }
+  h2 { font-size:16px; margin:32px 0 12px; }
+  button { font:inherit; font-weight:600; border:1px solid var(--line); border-radius:12px; padding:11px 16px; background:var(--card); color:var(--text); cursor:pointer; }
+  button:hover:not(:disabled) { border-color:var(--eye); }
+  button:disabled { opacity:.45; cursor:default; }
+  button:focus-visible { outline:3px solid var(--amber); outline-offset:2px; }
+  .main { background:var(--eye); border-color:var(--eye); color:#06202a; }
+  #drop { display:block; margin:0 auto; width:264px; height:264px; padding:12px; border-radius:50%; background:#05070f; border:2px solid var(--line); position:relative; }
+  #drop.over { border-color:var(--eye); }
+  #preview { width:236px; height:236px; border-radius:50%; display:block; }
+  #hint { position:absolute; inset:0; display:grid; place-content:center; text-align:center; color:var(--dim); font-weight:400; padding:40px; }
+  .row { display:flex; gap:10px; margin-top:16px; }
+  .row > * { flex:1; }
+  .seg button { background:none; color:var(--dim); }
+  .seg button[aria-pressed=true] { background:var(--card); color:var(--text); border-color:var(--eye); }
+  progress { width:100%; height:10px; margin-top:16px; accent-color:var(--eye); }
+  #msg { min-height:48px; margin:12px 0 0; color:var(--dim); }
+  #msg.bad { color:var(--bad); }
+  #list { list-style:none; margin:0; padding:0; }
+  #list li { display:flex; align-items:center; gap:12px; padding:10px 0; border-top:1px solid var(--line); }
+  #list img, #list .blank { width:44px; height:44px; border-radius:50%; background:var(--card); flex:none; }
+  #list span { flex:1; }
+  #list small { display:block; color:var(--dim); }
+  #list button { padding:7px 11px; font-size:14px; }
+  #version { color:var(--dim); font-size:13px; margin:32px 0 0; }
+  #space { color:var(--dim); margin:0; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Buddy App</h1><button id="connect" class="main">Connect</button></header>
+
+  <button id="drop" aria-label="Choose photos or GIFs">
+    <canvas id="preview" width="240" height="240"></canvas>
+    <span id="hint">Choose photos or GIFs, or drop them here</span>
+  </button>
+  <input id="file" type="file" accept="image/*,.gif" multiple hidden>
+
+  <div class="row seg">
+    <button id="fill" aria-pressed="true">Fill circle</button>
+    <button id="fit" aria-pressed="false">Fit whole image</button>
+  </div>
+  <div class="row">
+    <button id="send" class="main" disabled>Send to Buddy</button>
+    <button id="cancel" hidden>Cancel</button>
+  </div>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <p id="msg" role="status">Turn on the board, then press Connect and pick “Buddy”.</p>
+
+  <h2>On the board</h2>
+  <p id="space">Connect to see saved photos.</p>
+  <ul id="list"></ul>
+  <p id="version"></p>
+</main>
+
+<script>
+// Show any problem on the page, because phones hide error messages.
+function showProblem(text) {
+  var m = document.getElementById('msg');
+  m.textContent = 'App error: ' + text;
+  m.className = 'bad';
+}
+window.addEventListener('error', function (e) { showProblem(e.message + ' (line ' + e.lineno + ')'); });
+window.addEventListener('unhandledrejection', function (e) { showProblem(e.reason && e.reason.message || String(e.reason)); });
+</script>
+<script>
+'use strict';
+(() => {   // keeps our names separate from anything the browser app adds
+const uuid = n => `7b1e000${n}-5a3c-4c8e-9b1f-62d1a0c3e101`;
+const SIZE = 240, MAX_FRAME = 32 * 1024;
+const getBluetooth = () => window.buddyBluetooth || navigator.bluetooth;   // phone app, or browser
+const onPhone = window.buddyBluetooth || /iPhone|iPad|Android/.test(navigator.userAgent);
+let inFlight = onPhone ? 4500 : 8000;              // bytes sent before waiting for the board
+const $ = id => document.getElementById(id);
+
+let device = null, cmdChr = null, dataChr = null;
+let connected = false, sending = false, cancelled = false;
+let chunk = 20, freeSpace = 0, items = [], incoming = [];
+let files = [], mode = 'fill', transfer = null, previewRun = 0;
+
+const say = (text, bad) => { $('msg').textContent = text; $('msg').classList.toggle('bad', !!bad); };
+const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function refresh() {
+  $('connect').textContent = connected ? 'Disconnect' : 'Connect';
+  $('connect').disabled = sending;
+  $('send').disabled = !connected || sending || !files.length;
+  $('send').textContent = files.length > 1 ? `Send ${files.length} to Buddy` : 'Send to Buddy';
+  $('cancel').hidden = !sending;
+  $('drop').disabled = sending;
+  $('fill').disabled = $('fit').disabled = sending;
+  for (const b of $('list').querySelectorAll('button')) b.disabled = sending || !connected;
+}
+
+/* ---------- drawing an image into the 240 x 240 round screen ---------- */
+
+const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+
+function place(ctx, src, w, h) {
+  const s = mode === 'fill' ? Math.max(SIZE / w, SIZE / h) : Math.min(SIZE / w, SIZE / h);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, (SIZE - w * s) / 2, (SIZE - h * s) / 2, w * s, h * s);
+}
+
+async function toJpeg(canvas, quality) {
+  for (let q = quality; q > 0.2; q -= 0.15) {
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
+    if (blob && blob.size <= MAX_FRAME) return new Uint8Array(await blob.arrayBuffer());
+  }
+  throw new Error('That image could not be made small enough.');
+}
+
+function loadImage(file) {
+  return new Promise((ok, fail) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => { ok(img); setTimeout(() => URL.revokeObjectURL(url), 1000); };
+    img.onerror = () => { URL.revokeObjectURL(url); fail(new Error(`This browser can't open ${file.name}. Try a JPG, PNG or GIF.`)); };
+    img.src = url;
+  });
+}
+
+/* ---------- GIF decoder ---------- */
+
+function lzw(data, minBits, count) {
+  const out = new Uint8Array(count), prefix = new Int16Array(4096), suffix = new Uint8Array(4096), stack = new Uint8Array(4097);
+  const clear = 1 << minBits, end = clear + 1;
+  for (let i = 0; i < clear; i++) suffix[i] = i;
+  let bits = minBits + 1, next = clear + 2, old = -1, first = 0, acc = 0, have = 0, p = 0, o = 0;
+  while (o < count) {
+    while (have < bits) {
+      if (p >= data.length) return out;
+      acc |= data[p++] << have;
+      have += 8;
+    }
+    let code = acc & ((1 << bits) - 1);
+    acc >>>= bits;
+    have -= bits;
+    if (code === clear) { bits = minBits + 1; next = clear + 2; old = -1; continue; }
+    if (code === end) break;
+    if (old < 0) {
+      if (code >= clear) break;
+      out[o++] = first = suffix[code];
+      old = code;
+      continue;
+    }
+    if (code > next) break;
+    const seen = code;
+    let n = 0;
+    if (code === next) { stack[n++] = first; code = old; }
+    while (code >= clear) { stack[n++] = suffix[code]; code = prefix[code]; }
+    first = suffix[code];
+    stack[n++] = first;
+    if (next < 4096) {
+      prefix[next] = old;
+      suffix[next++] = first;
+      if (next === (1 << bits) && bits < 12) bits++;
+    }
+    old = seen;
+    while (n && o < count) out[o++] = stack[--n];
+  }
+  return out;
+}
+
+// Yields {canvas, delay} for every frame, fully composited.
+function* gifFrames(b) {
+  const u16 = i => b[i] | b[i + 1] << 8;
+  const W = u16(6), H = u16(8);
+  if (!W || !H || W * H > 16e6) throw new Error('That GIF is too large to open.');
+  let p = 13, global = null, gce = { delay: 100, dispose: 0, clear: -1 };
+  if (b[10] & 0x80) { const n = 3 * (2 << (b[10] & 7)); global = b.subarray(p, p + n); p += n; }
+  const canvas = makeCanvas(W, H), ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const patch = makeCanvas(1, 1), pctx = patch.getContext('2d');
+  while (p < b.length) {
+    const kind = b[p++];
+    if (kind === 0x3B) return;
+    if (kind === 0x21) {
+      if (b[p++] === 0xF9) {
+        const d = u16(p + 2) * 10;
+        gce = { delay: d < 20 ? 100 : d, dispose: b[p + 1] >> 2 & 7, clear: b[p + 1] & 1 ? b[p + 4] : -1 };
+      }
+      while (b[p]) p += b[p] + 1;
+      p++;
+      continue;
+    }
+    if (kind !== 0x2C) return;
+    const x = u16(p), y = u16(p + 2), w = u16(p + 4), h = u16(p + 6), flags = b[p + 8];
+    p += 9;
+    let table = global;
+    if (flags & 0x80) { const n = 3 * (2 << (flags & 7)); table = b.subarray(p, p + n); p += n; }
+    const minBits = b[p++], parts = [];
+    let total = 0;
+    while (b[p]) { const s = b.subarray(p + 1, p + 1 + b[p]); parts.push(s); total += s.length; p += b[p] + 1; }
+    p++;
+    if (!w || !h || w * h > 16e6 || !table || minBits > 11) return;
+    const data = new Uint8Array(total);
+    let at = 0;
+    for (const s of parts) { data.set(s, at); at += s.length; }
+    const px = lzw(data, minBits, w * h);
+
+    const img = new ImageData(w, h);
+    const rows = [];
+    if (flags & 0x40) for (const [s, step] of [[0, 8], [4, 8], [2, 4], [1, 2]]) for (let r = s; r < h; r += step) rows.push(r);
+    for (let r = 0; r < h; r++) {
+      let d = (rows.length ? rows[r] : r) * w * 4;
+      for (let c = 0, i = r * w; c < w; c++, i++, d += 4) {
+        const v = px[i];
+        if (v === gce.clear) continue;
+        img.data[d] = table[v * 3]; img.data[d + 1] = table[v * 3 + 1]; img.data[d + 2] = table[v * 3 + 2]; img.data[d + 3] = 255;
+      }
+    }
+    const before = gce.dispose === 3 ? ctx.getImageData(0, 0, W, H) : null;
+    patch.width = w; patch.height = h;
+    pctx.putImageData(img, 0, 0);
+    ctx.drawImage(patch, x, y);
+    yield { canvas, delay: gce.delay };
+    if (gce.dispose === 2) ctx.clearRect(x, y, w, h);
+    if (before) ctx.putImageData(before, 0, 0);
+    gce = { delay: 100, dispose: 0, clear: -1 };
+  }
+}
+
+async function readGif(file) {
+  const b = new Uint8Array(await file.slice(0, 6).arrayBuffer());
+  if (String.fromCharCode(...b).slice(0, 4) !== 'GIF8') return null;
+  return new Uint8Array(await file.arrayBuffer());
+}
+
+/* ---------- building the file the board stores ---------- */
+
+function pack(frames) {
+  const out = new Uint8Array(8 + frames.reduce((n, f) => n + 6 + f.jpeg.length, 0)), v = new DataView(out.buffer);
+  out.set([66, 85, 68, 49]);   // "BUD1"
+  v.setUint16(4, frames.length, true);
+  let p = 8;
+  for (const f of frames) {
+    v.setUint16(p, Math.min(65535, Math.round(f.delay)), true);
+    v.setUint32(p + 2, f.jpeg.length, true);
+    out.set(f.jpeg, p + 6);
+    p += 6 + f.jpeg.length;
+  }
+  return out;
+}
+
+async function encodeGif(bytes, minDelay, quality, budget) {
+  const small = makeCanvas(SIZE, SIZE), ctx = small.getContext('2d'), frames = [];
+  let total = 8;
+  for (const f of gifFrames(bytes)) {
+    if (cancelled) throw new Error('Cancelled.');
+    const last = frames[frames.length - 1];
+    if (last && last.delay < minDelay) { last.delay += f.delay; continue; }   // merge very fast frames
+    place(ctx, f.canvas, f.canvas.width, f.canvas.height);
+    const jpeg = await toJpeg(small, quality);
+    total += 6 + jpeg.length;
+    if (total > budget) return null;
+    frames.push({ jpeg, delay: f.delay });
+  }
+  if (!frames.length) throw new Error('That GIF looks damaged.');
+  return pack(frames);
+}
+
+async function buildFile(file) {
+  const gif = await readGif(file), budget = Math.min(freeSpace, 900000);
+  if (gif) {
+    let minDelay = 80, quality = 0.7;
+    for (let i = 0; i < 7; i++) {
+      const out = await encodeGif(gif, minDelay, quality, budget);
+      if (out) return out;
+      minDelay *= 1.4;
+      quality = Math.max(0.4, quality - 0.08);
+    }
+    throw new Error(`${file.name} is too long to fit. Delete some photos or use a shorter GIF.`);
+  }
+  const img = await loadImage(file), c = makeCanvas(SIZE, SIZE);
+  place(c.getContext('2d'), img, img.naturalWidth, img.naturalHeight);
+  const out = pack([{ jpeg: await toJpeg(c, 0.88), delay: 1000 }]);
+  if (out.length > budget) throw new Error('The board is full. Delete some photos first.');
+  return out;
+}
+
+/* ---------- preview ---------- */
+
+async function preview() {
+  const run = ++previewRun, file = files[0];
+  if (!file) return;
+  const ctx = $('preview').getContext('2d');
+  try {
+    const gif = await readGif(file);
+    if (!gif) {
+      const img = await loadImage(file);
+      if (run === previewRun) place(ctx, img, img.naturalWidth, img.naturalHeight);
+      return;
+    }
+    while (run === previewRun) {
+      let count = 0;
+      for (const f of gifFrames(gif)) {
+        if (run !== previewRun) return;
+        place(ctx, f.canvas, f.canvas.width, f.canvas.height);
+        count++;
+        await sleep(f.delay);
+      }
+      if (count < 2) return;
+    }
+  } catch (e) { if (run === previewRun) say(e.message, true); }
+}
+
+function choose(list) {
+  files = [...list].filter(f => f.type.startsWith('image/') || /\.(gif|jpe?g|png|webp|heic)$/i.test(f.name));
+  if (!files.length) return say('Pick an image or GIF file.', true);
+  $('hint').hidden = true;
+  $('hint').style.display = 'none';
+  say(connected ? (files.length > 1 ? `${files.length} files ready to send.` : `${files[0].name} is ready to send.`) : 'Ready. Press Connect, then send.');
+  refresh();
+  preview();
+}
+
+function setMode(m) {
+  mode = m;
+  $('fill').setAttribute('aria-pressed', m === 'fill');
+  $('fit').setAttribute('aria-pressed', m === 'fit');
+  preview();
+}
+
+/* ---------- Bluetooth ---------- */
+
+// Some phone browsers only have the older writeValue.
+const writeSure = (chr, v) => chr.writeValueWithResponse ? chr.writeValueWithResponse(v) : chr.writeValue(v);
+const writeFast = (chr, v) => chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(v) : chr.writeValue(v);
+const listen = (target, name, fn) => { if (target.addEventListener) target.addEventListener(name, fn); else target['on' + name] = fn; };
+const command = (id, ...bytes) => writeSure(cmdChr, new Uint8Array([id, ...bytes]));
+const le16 = n => [n & 255, n >> 8 & 255];
+const le32 = n => [...le16(n), ...le16(n >>> 16)];
+
+function onEvent(e) {
+  const v = e.target.value, type = v.getUint8(0);
+  if (type === 0x81 && transfer) {
+    transfer.written = v.getUint32(1, true);
+    transfer.expected = v.getUint32(5, true);
+    transfer.acks++;
+    transfer.wake();
+  } else if (type === 0x82 && transfer) {
+    transfer.result = { code: v.getUint8(1), id: v.getUint16(2, true) };
+    transfer.wake();
+  } else if (type === 0x84) {
+    incoming.push({ id: v.getUint16(1, true), frames: v.getUint16(3, true), size: v.getUint32(5, true) });
+  } else if (type === 0x83) {
+    chunk = Math.max(16, Math.min(512, v.getUint16(1, true)) - 4);
+    freeSpace = v.getUint32(3, true);
+    items = incoming;
+    incoming = [];
+    showList();
+    if (listWaiter) { listWaiter(); listWaiter = null; }
+  }
+}
+
+let listWaiter = null;
+async function askList() {
+  incoming = [];
+  const done = new Promise((ok, fail) => { listWaiter = ok; setTimeout(() => fail(new Error('The board did not answer. Press RESET on it and try again.')), 6000); });
+  await command(0x05);
+  await done;
+}
+
+function onDrop() {
+  connected = false;
+  if (transfer) { transfer.lost = true; transfer.wake(); }
+  else say('Disconnected.');
+  refresh();
+}
+
+async function connect() {
+  if (connected) return device.gatt.disconnect();
+  const bluetooth = getBluetooth();
+  if (!bluetooth) return say('This browser has no Bluetooth support. Use Chrome or Edge on a computer or Android phone. On iPhone, open this page in the free Bluefy app, or use the Buddy phone app.', true);
+  say('Looking for Buddy… pick it from the list when it appears.');
+  const slow = setTimeout(() => say('Still looking. Check the board is on and its last screen says Ready, that Bluetooth is on, and that this app is allowed to use Bluetooth in your phone or computer settings. Then press Connect again.'), 12000);
+  try {
+    device = await bluetooth.requestDevice({ filters: [{ services: [uuid(1)] }] });
+    clearTimeout(slow);
+    listen(device, 'gattserverdisconnected', onDrop);
+    say('Connecting…');
+    $('connect').disabled = true;
+    const service = await (await device.gatt.connect()).getPrimaryService(uuid(1));
+    cmdChr = await service.getCharacteristic(uuid(2));
+    dataChr = await service.getCharacteristic(uuid(3));
+    const events = await service.getCharacteristic(uuid(4));
+    listen(events, 'characteristicvaluechanged', onEvent);
+    await events.startNotifications();
+    await command(0x06, ...le32(Math.floor(Date.now() / 1000)));   // set the board's clock
+    await askList();
+    connected = true;
+    say(files.length ? 'Connected. Press Send.' : 'Connected. Choose a photo or GIF.');
+  } catch (e) {
+    clearTimeout(slow);
+    if (device && device.gatt && device.gatt.connected) device.gatt.disconnect();
+    say(e.name === 'NotFoundError' ? 'No board picked. Check it is on and nearby, then press Connect.' : `Couldn't connect: ${e.message}`, true);
+  }
+  refresh();
+}
+
+async function sendFile(bytes, label) {
+  const t = transfer = { written: 0, expected: 0, acks: 0, result: null, lost: false, wake: () => {} };
+  const change = ms => new Promise(r => { const id = setTimeout(r, ms, false); t.wake = () => { clearTimeout(id); r(true); }; });
+  const check = () => {
+    if (t.lost) throw new Error('Bluetooth dropped out. Move closer, reconnect and try again.');
+    if (cancelled) throw new Error('Cancelled.');
+  };
+  try {
+    let first = change(6000);
+    await command(0x01, ...le32(bytes.length));
+    if (!t.acks && !t.result) await first;
+    let sent = 0, stalls = 0;
+    const started = performance.now();
+    while (!t.result) {
+      check();
+      if (!t.acks) throw new Error('The board did not answer. Press RESET on it and try again.');
+      if (sent < bytes.length && sent - t.written + chunk <= inFlight) {
+        const part = bytes.subarray(sent, sent + chunk), packet = new Uint8Array(4 + part.length);
+        packet.set(le32(sent));
+        packet.set(part, 4);
+        await writeFast(dataChr, packet);
+        sent += part.length;
+      } else {
+        const acks = t.acks, moved = change(700);
+        if (t.result || await moved) {
+          if (t.acks !== acks) stalls = 0;
+        } else {                                        // nothing heard: ask, then resend from there
+          inFlight = Math.max(3000, inFlight / 2);     // go gentler from now on
+          if (++stalls > 8) throw new Error('The transfer stalled. Move closer and try again.');
+          const answer = change(1500);
+          await command(0x08);
+          if (t.acks === acks && !t.result) await answer;
+          sent = t.expected;
+        }
+      }
+      $('bar').value = t.written / bytes.length;
+      const secs = (performance.now() - started) / 1000;
+      if (t.written && secs > 1) say(`${label}: ${kb(t.written)} of ${kb(bytes.length)}, about ${Math.ceil((bytes.length - t.written) / (t.written / secs))} s left`);
+    }
+    const why = { 1: 'The board said the file was damaged. Try again.', 2: 'The board could not save it. Delete some photos and try again.', 3: 'The board is full. Delete some photos first.' };
+    if (t.result.code) throw new Error(why[t.result.code] || 'The board rejected the file.');
+    return t.result.id;
+  } catch (e) {
+    if (!t.lost && !t.result) await command(0x03).catch(() => {});
+    throw e;
+  } finally { transfer = null; }
+}
+
+async function sendAll() {
+  sending = true;
+  cancelled = false;
+  $('bar').hidden = false;
+  refresh();
+  let done = 0;
+  try {
+    while (files.length) {
+      const file = files[0], label = files.length + done > 1 ? `Sending ${done + 1} of ${files.length + done}` : 'Sending';
+      $('bar').value = 0;
+      preview();
+      say(`Preparing ${file.name}…`);
+      const bytes = await buildFile(file);
+      say(`${label}…`);
+      const id = await sendFile(bytes, label);
+      saveThumb(id, bytes.length);
+      done++;
+      files.shift();
+      await askList();
+    }
+    say(done > 1 ? `Sent ${done}. They're on your Buddy now.` : "Sent. It's on your Buddy now.");
+  } catch (e) { say((done ? `${done} sent. ` : '') + e.message, e.message !== 'Cancelled.'); }
+  sending = false;
+  $('bar').hidden = true;
+  refresh();
+}
+
+/* ---------- list of saved photos ---------- */
+
+const thumbKey = (id, size) => `buddy-${id}-${size}`;
+function saveThumb(id, size) {
+  try {
+    const c = makeCanvas(88, 88);
+    c.getContext('2d').drawImage($('preview'), 0, 0, 88, 88);
+    localStorage.setItem(thumbKey(id, size), c.toDataURL('image/jpeg', 0.7));
+  } catch (e) { /* thumbnails are optional */ }
+}
+function getThumb(it) { try { return localStorage.getItem(thumbKey(it.id, it.size)); } catch (e) { return null; } }
+
+function showList() {
+  $('space').textContent = `${items.length ? items.length + ' saved' : 'Nothing saved yet'}, ${kb(freeSpace)} free.`;
+  $('list').replaceChildren(...[...items].reverse().map(it => {
+    const li = document.createElement('li'), src = getThumb(it);
+    const pic = document.createElement(src ? 'img' : 'div');
+    if (src) { pic.src = src; pic.alt = ''; } else pic.className = 'blank';
+    const text = document.createElement('span'), small = document.createElement('small');
+    text.textContent = `${it.frames > 1 ? 'GIF' : 'Photo'} ${it.id}`;
+    small.textContent = (it.frames > 1 ? `${it.frames} frames, ` : '') + kb(it.size);
+    text.append(small);
+    const show = document.createElement('button'), del = document.createElement('button');
+    show.textContent = 'Show';
+    show.onclick = () => command(0x07, ...le16(it.id)).catch(e => say(e.message, true));
+    del.textContent = 'Delete';
+    del.onclick = async () => {
+      if (del.textContent === 'Delete') { del.textContent = 'Sure?'; setTimeout(() => { del.textContent = 'Delete'; }, 3000); return; }
+      try { localStorage.removeItem(thumbKey(it.id, it.size)); } catch (e) { /* fine */ }
+      await command(0x04, ...le16(it.id)).catch(e => say(e.message, true));
+    };
+    li.append(pic, text, show, del);
+    return li;
+  }));
+  refresh();
+}
+
+$('connect').onclick = connect;
+$('send').onclick = sendAll;
+$('cancel').onclick = () => { cancelled = true; if (transfer) transfer.wake(); };
+$('drop').onclick = () => $('file').click();
+$('file').onchange = e => { if (e.target.files.length) choose(e.target.files); e.target.value = ''; };
+$('fill').onclick = () => setMode('fill');
+$('fit').onclick = () => setMode('fit');
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+addEventListener('dragleave', () => $('drop').classList.remove('over'));
+addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); if (!sending && e.dataTransfer.files.length) choose(e.dataTransfer.files); });
+if (onPhone) $('hint').textContent = 'Choose photos or GIFs';
+$('version').textContent = 'Version 2, ' + (getBluetooth() ? 'Bluetooth available' : 'no Bluetooth in this browser');
+refresh();
+})();
+</script>
+</body>
+</html>
