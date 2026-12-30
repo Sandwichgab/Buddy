@@ -35,19 +35,25 @@
   #list small { display:block; color:var(--dim); }
   #list button { padding:7px 11px; font-size:14px; }
   #version { color:var(--dim); font-size:13px; margin:32px 0 0; }
+  .note { color:var(--dim); margin:0; }
+  .note.bad { color:var(--bad); }
+  #setup { margin-top:12px; }
+  #setup label { display:block; margin-bottom:6px; }
+  #setup input { width:100%; font:inherit; padding:11px 12px; border-radius:12px; border:1px solid var(--line); background:#05070f; color:var(--text); }
+  #setup input:focus-visible { outline:3px solid var(--amber); outline-offset:2px; }
   #space { color:var(--dim); margin:0; }
 </style>
 </head>
 <body>
 <main>
   <header><h1>Buddy App</h1><button id="connect" class="main">Connect</button></header>
-
+ 
   <button id="drop" aria-label="Choose photos or GIFs">
     <canvas id="preview" width="240" height="240"></canvas>
     <span id="hint">Choose photos or GIFs, or drop them here</span>
   </button>
   <input id="file" type="file" accept="image/*,.gif" multiple hidden>
-
+ 
   <div class="row seg">
     <button id="fill" aria-pressed="true">Fill circle</button>
     <button id="fit" aria-pressed="false">Fit whole image</button>
@@ -58,13 +64,21 @@
   </div>
   <progress id="bar" max="1" value="0" hidden></progress>
   <p id="msg" role="status">Turn on the board, then press Connect and pick “Buddy”.</p>
-
+ 
+  <h2>Spotify CD</h2>
+  <p id="music" class="note">Shows the album you're playing as a spinning CD. On Buddy, swipe left once to see it.</p>
+  <div id="setup" hidden>
+    <label for="cid">Client ID from your Spotify developer app</label>
+    <input id="cid" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64">
+  </div>
+  <div class="row"><button id="spotify">Log in to Spotify</button><button id="forget" hidden>Log out</button></div>
+ 
   <h2>On the board</h2>
   <p id="space">Connect to see saved photos.</p>
   <ul id="list"></ul>
   <p id="version"></p>
 </main>
-
+ 
 <script>
 // Show any problem on the page, because phones hide error messages.
 function showProblem(text) {
@@ -84,16 +98,16 @@ const getBluetooth = () => window.buddyBluetooth || navigator.bluetooth;   // ph
 const onPhone = window.buddyBluetooth || /iPhone|iPad|Android/.test(navigator.userAgent);
 let inFlight = onPhone ? 4500 : 8000;              // bytes sent before waiting for the board
 const $ = id => document.getElementById(id);
-
+ 
 let device = null, cmdChr = null, dataChr = null;
 let connected = false, sending = false, cancelled = false;
 let chunk = 20, freeSpace = 0, items = [], incoming = [];
 let files = [], mode = 'fill', transfer = null, previewRun = 0;
-
+ 
 const say = (text, bad) => { $('msg').textContent = text; $('msg').classList.toggle('bad', !!bad); };
 const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-
+ 
 function refresh() {
   $('connect').textContent = connected ? 'Disconnect' : 'Connect';
   $('connect').disabled = sending;
@@ -104,11 +118,11 @@ function refresh() {
   $('fill').disabled = $('fit').disabled = sending;
   for (const b of $('list').querySelectorAll('button')) b.disabled = sending || !connected;
 }
-
+ 
 /* ---------- drawing an image into the 240 x 240 round screen ---------- */
-
+ 
 const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
-
+ 
 function place(ctx, src, w, h) {
   const s = mode === 'fill' ? Math.max(SIZE / w, SIZE / h) : Math.min(SIZE / w, SIZE / h);
   ctx.fillStyle = '#000';
@@ -116,7 +130,7 @@ function place(ctx, src, w, h) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(src, (SIZE - w * s) / 2, (SIZE - h * s) / 2, w * s, h * s);
 }
-
+ 
 async function toJpeg(canvas, quality) {
   for (let q = quality; q > 0.2; q -= 0.15) {
     const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
@@ -124,7 +138,7 @@ async function toJpeg(canvas, quality) {
   }
   throw new Error('That image could not be made small enough.');
 }
-
+ 
 function loadImage(file) {
   return new Promise((ok, fail) => {
     const img = new Image(), url = URL.createObjectURL(file);
@@ -133,9 +147,9 @@ function loadImage(file) {
     img.src = url;
   });
 }
-
+ 
 /* ---------- GIF decoder ---------- */
-
+ 
 function lzw(data, minBits, count) {
   const out = new Uint8Array(count), prefix = new Int16Array(4096), suffix = new Uint8Array(4096), stack = new Uint8Array(4097);
   const clear = 1 << minBits, end = clear + 1;
@@ -175,7 +189,7 @@ function lzw(data, minBits, count) {
   }
   return out;
 }
-
+ 
 // Yields {canvas, delay} for every frame, fully composited.
 function* gifFrames(b) {
   const u16 = i => b[i] | b[i + 1] << 8;
@@ -211,7 +225,7 @@ function* gifFrames(b) {
     let at = 0;
     for (const s of parts) { data.set(s, at); at += s.length; }
     const px = lzw(data, minBits, w * h);
-
+ 
     const img = new ImageData(w, h);
     const rows = [];
     if (flags & 0x40) for (const [s, step] of [[0, 8], [4, 8], [2, 4], [1, 2]]) for (let r = s; r < h; r += step) rows.push(r);
@@ -233,15 +247,15 @@ function* gifFrames(b) {
     gce = { delay: 100, dispose: 0, clear: -1 };
   }
 }
-
+ 
 async function readGif(file) {
   const b = new Uint8Array(await file.slice(0, 6).arrayBuffer());
   if (String.fromCharCode(...b).slice(0, 4) !== 'GIF8') return null;
   return new Uint8Array(await file.arrayBuffer());
 }
-
+ 
 /* ---------- building the file the board stores ---------- */
-
+ 
 function pack(frames) {
   const out = new Uint8Array(8 + frames.reduce((n, f) => n + 6 + f.jpeg.length, 0)), v = new DataView(out.buffer);
   out.set([66, 85, 68, 49]);   // "BUD1"
@@ -255,7 +269,7 @@ function pack(frames) {
   }
   return out;
 }
-
+ 
 async function encodeGif(bytes, minDelay, quality, budget) {
   const small = makeCanvas(SIZE, SIZE), ctx = small.getContext('2d'), frames = [];
   let total = 8;
@@ -272,7 +286,7 @@ async function encodeGif(bytes, minDelay, quality, budget) {
   if (!frames.length) throw new Error('That GIF looks damaged.');
   return pack(frames);
 }
-
+ 
 async function buildFile(file) {
   const gif = await readGif(file), budget = Math.min(freeSpace, 900000);
   if (gif) {
@@ -291,9 +305,9 @@ async function buildFile(file) {
   if (out.length > budget) throw new Error('The board is full. Delete some photos first.');
   return out;
 }
-
+ 
 /* ---------- preview ---------- */
-
+ 
 async function preview() {
   const run = ++previewRun, file = files[0];
   if (!file) return;
@@ -317,7 +331,7 @@ async function preview() {
     }
   } catch (e) { if (run === previewRun) say(e.message, true); }
 }
-
+ 
 function choose(list) {
   files = [...list].filter(f => f.type.startsWith('image/') || /\.(gif|jpe?g|png|webp|heic)$/i.test(f.name));
   if (!files.length) return say('Pick an image or GIF file.', true);
@@ -327,16 +341,16 @@ function choose(list) {
   refresh();
   preview();
 }
-
+ 
 function setMode(m) {
   mode = m;
   $('fill').setAttribute('aria-pressed', m === 'fill');
   $('fit').setAttribute('aria-pressed', m === 'fit');
   preview();
 }
-
+ 
 /* ---------- Bluetooth ---------- */
-
+ 
 // Some phone browsers only have the older writeValue.
 const writeSure = (chr, v) => chr.writeValueWithResponse ? chr.writeValueWithResponse(v) : chr.writeValue(v);
 const writeFast = (chr, v) => chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(v) : chr.writeValue(v);
@@ -344,7 +358,7 @@ const listen = (target, name, fn) => { if (target.addEventListener) target.addEv
 const command = (id, ...bytes) => writeSure(cmdChr, new Uint8Array([id, ...bytes]));
 const le16 = n => [n & 255, n >> 8 & 255];
 const le32 = n => [...le16(n), ...le16(n >>> 16)];
-
+ 
 function onEvent(e) {
   const v = e.target.value, type = v.getUint8(0);
   if (type === 0x81 && transfer) {
@@ -366,7 +380,7 @@ function onEvent(e) {
     if (listWaiter) { listWaiter(); listWaiter = null; }
   }
 }
-
+ 
 let listWaiter = null;
 async function askList() {
   incoming = [];
@@ -374,14 +388,15 @@ async function askList() {
   await command(0x05);
   await done;
 }
-
+ 
 function onDrop() {
   connected = false;
+  sentCover = sentState = null;
   if (transfer) { transfer.lost = true; transfer.wake(); }
   else say('Disconnected.');
   refresh();
 }
-
+ 
 async function connect() {
   if (connected) return device.gatt.disconnect();
   const bluetooth = getBluetooth();
@@ -403,6 +418,7 @@ async function connect() {
     await command(0x06, ...le32(Math.floor(Date.now() / 1000)));   // set the board's clock
     await askList();
     connected = true;
+    musicSoon();
     say(files.length ? 'Connected. Press Send.' : 'Connected. Choose a photo or GIF.');
   } catch (e) {
     clearTimeout(slow);
@@ -411,8 +427,8 @@ async function connect() {
   }
   refresh();
 }
-
-async function sendFile(bytes, label) {
+ 
+async function sendFile(bytes, label, kind = 0) {
   const t = transfer = { written: 0, expected: 0, acks: 0, result: null, lost: false, wake: () => {} };
   const change = ms => new Promise(r => { const id = setTimeout(r, ms, false); t.wake = () => { clearTimeout(id); r(true); }; });
   const check = () => {
@@ -421,7 +437,7 @@ async function sendFile(bytes, label) {
   };
   try {
     let first = change(6000);
-    await command(0x01, ...le32(bytes.length));
+    await command(0x01, ...le32(bytes.length), ...(kind ? [kind] : []));
     if (!t.acks && !t.result) await first;
     let sent = 0, stalls = 0;
     const started = performance.now();
@@ -447,6 +463,7 @@ async function sendFile(bytes, label) {
           sent = t.expected;
         }
       }
+      if (kind) continue;                               // album covers go quietly
       $('bar').value = t.written / bytes.length;
       const secs = (performance.now() - started) / 1000;
       if (t.written && secs > 1) say(`${label}: ${kb(t.written)} of ${kb(bytes.length)}, about ${Math.ceil((bytes.length - t.written) / (t.written / secs))} s left`);
@@ -459,9 +476,11 @@ async function sendFile(bytes, label) {
     throw e;
   } finally { transfer = null; }
 }
-
+ 
 async function sendAll() {
   sending = true;
+  refresh();
+  while (coverBusy) await sleep(100);                  // let an album cover finish first
   cancelled = false;
   $('bar').hidden = false;
   refresh();
@@ -486,9 +505,9 @@ async function sendAll() {
   $('bar').hidden = true;
   refresh();
 }
-
+ 
 /* ---------- list of saved photos ---------- */
-
+ 
 const thumbKey = (id, size) => `buddy-${id}-${size}`;
 function saveThumb(id, size) {
   try {
@@ -498,7 +517,7 @@ function saveThumb(id, size) {
   } catch (e) { /* thumbnails are optional */ }
 }
 function getThumb(it) { try { return localStorage.getItem(thumbKey(it.id, it.size)); } catch (e) { return null; } }
-
+ 
 function showList() {
   $('space').textContent = `${items.length ? items.length + ' saved' : 'Nothing saved yet'}, ${kb(freeSpace)} free.`;
   $('list').replaceChildren(...[...items].reverse().map(it => {
@@ -516,6 +535,7 @@ function showList() {
     del.onclick = async () => {
       if (del.textContent === 'Delete') { del.textContent = 'Sure?'; setTimeout(() => { del.textContent = 'Delete'; }, 3000); return; }
       try { localStorage.removeItem(thumbKey(it.id, it.size)); } catch (e) { /* fine */ }
+      while (coverBusy) await sleep(100);
       await command(0x04, ...le16(it.id)).catch(e => say(e.message, true));
     };
     li.append(pic, text, show, del);
@@ -523,7 +543,178 @@ function showList() {
   }));
   refresh();
 }
-
+ 
+/* ---------- Spotify: the album cover as a CD ---------- */
+ 
+const COVER = 178, AUTH = 'https://accounts.spotify.com';
+const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
+const store = {
+  get: k => { try { return JSON.parse(localStorage.getItem('spotify-' + k)); } catch (e) { return null; } },
+  set: (k, v) => { try { v == null ? localStorage.removeItem('spotify-' + k) : localStorage.setItem('spotify-' + k, JSON.stringify(v)); } catch (e) { /* private browsing */ } },
+};
+let coverBusy = false, sentCover = null, sentState = null, musicTimer = 0, coverFails = 0;
+ 
+const note = (text, bad) => { $('music').textContent = text; $('music').classList.toggle('bad', !!bad); };
+const base64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+ 
+function musicButtons() {
+  const token = store.get('token');
+  $('spotify').hidden = !!token;
+  $('forget').hidden = !token;
+  $('setup').hidden = !!token || !!store.get('client');
+  if (window.buddyBluetooth) {                          // the installed app cannot do the login yet
+    $('spotify').hidden = $('setup').hidden = true;
+    if (!token) note('Spotify works in the web version of this app for now.');
+  }
+}
+ 
+async function spotifyLogin() {
+  const id = (store.get('client') || $('cid').value).trim();
+  if (!/^[0-9a-f]{32}$/i.test(id)) {
+    $('setup').hidden = false;
+    $('cid').focus();
+    return note('Paste the Client ID first. It is 32 letters and numbers, from your app on developer.spotify.com.', true);
+  }
+  store.set('client', id);
+  const verifier = base64url(crypto.getRandomValues(new Uint8Array(48))), state = base64url(crypto.getRandomValues(new Uint8Array(12)));
+  store.set('login', { verifier, state });
+  const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location.href = AUTH + '/authorize?' + new URLSearchParams({ client_id: id, response_type: 'code', redirect_uri: redirectUri, scope: 'user-read-currently-playing', state, code_challenge_method: 'S256', code_challenge: challenge });
+}
+ 
+async function askToken(fields) {
+  const res = await fetch(AUTH + '/api/token', { method: 'POST', body: new URLSearchParams({ client_id: store.get('client'), ...fields }) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error_description || data.error || 'Spotify said no.'), { login: res.status === 400 || res.status === 401 });
+  const old = store.get('token') || {};
+  store.set('token', { access: data.access_token, refresh: data.refresh_token || old.refresh, until: Date.now() + (data.expires_in - 60) * 1000 });
+}
+ 
+// Spotify sends people back here with a code in the address.
+async function finishLogin() {
+  const q = new URLSearchParams(location.search), login = store.get('login');
+  if (!q.has('state') || !(q.has('code') || q.has('error'))) return;
+  history.replaceState(null, '', location.pathname);
+  store.set('login', null);
+  if (!login || q.get('state') !== login.state) return note('That Spotify login did not match. Press Log in to try again.', true);
+  if (q.has('error')) return note('Spotify login was cancelled.', true);
+  try {
+    await askToken({ grant_type: 'authorization_code', code: q.get('code'), redirect_uri: redirectUri, code_verifier: login.verifier });
+    note('Logged in to Spotify. Now connect Buddy and play a song.');
+  } catch (e) {
+    store.set('client', null);
+    note(`Spotify login failed: ${e.message} Check the Client ID and that the Redirect URI is exactly ${redirectUri}`, true);
+  }
+}
+ 
+function spotifyLogout() {
+  store.set('token', null);
+  store.set('client', null);
+  sentCover = null;
+  if (connected) command(0x09, 0).catch(() => {});
+  sentState = null;
+  note('Logged out of Spotify.');
+  musicButtons();
+}
+ 
+// Turns a cover into the board's format: 256 colours and 178 x 178 pixels.
+function coverFile(img) {
+  const c = makeCanvas(COVER, COVER), ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, COVER, COVER);
+  const px = ctx.getImageData(0, 0, COVER, COVER).data, n = COVER * COVER;
+  // median cut: keep splitting the box of colours that is most spread out
+  const spread = b => {
+    const lo = [255, 255, 255], hi = [0, 0, 0];
+    for (const i of b) for (let k = 0; k < 3; k++) { const v = px[i * 4 + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    let axis = 0;
+    for (let k = 1; k < 3; k++) if (hi[k] - lo[k] > hi[axis] - lo[axis]) axis = k;
+    return { b, axis, score: (hi[axis] - lo[axis]) * Math.sqrt(b.length) };
+  };
+  const boxes = [spread(Array.from({ length: n }, (_, i) => i))];
+  while (boxes.length < 256) {
+    let at = 0;
+    for (let i = 1; i < boxes.length; i++) if (boxes[i].score > boxes[at].score) at = i;
+    const { b, axis, score } = boxes[at];
+    if (score <= 0) break;
+    b.sort((p, q) => px[p * 4 + axis] - px[q * 4 + axis]);
+    const half = b.length >> 1;
+    boxes.splice(at, 1, spread(b.slice(0, half)), spread(b.slice(half)));
+  }
+  const out = new Uint8Array(516 + n);
+  out.set([66, 67, 68, 49]);   // "BCD1"
+  boxes.forEach(({ b }, k) => {
+    const sum = [0, 0, 0];
+    for (const i of b) { sum[0] += px[i * 4]; sum[1] += px[i * 4 + 1]; sum[2] += px[i * 4 + 2]; out[516 + i] = k; }
+    const [R, G, B] = sum.map(v => Math.round(v / b.length)), v = (R >> 3) << 11 | (G >> 2) << 5 | B >> 3;
+    out[4 + k * 2] = v & 255;
+    out[5 + k * 2] = v >> 8;
+  });
+  return out;
+}
+ 
+function loadCover(url) {
+  return new Promise((ok, fail) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => ok(img);
+    img.onerror = () => fail(new Error('The album cover did not load.'));
+    img.src = url;
+  });
+}
+ 
+// Looks at what is playing and passes it on. Returns how long to wait before looking again.
+async function checkMusic() {
+  let token = store.get('token');
+  if (!token || !connected || sending || document.hidden) return 3000;
+  if (Date.now() > token.until) { await askToken({ grant_type: 'refresh_token', refresh_token: token.refresh }); token = store.get('token'); }
+  const res = await fetch('https://api.spotify.com/v1/me/player/currently-playing?additional_types=track,episode', { headers: { Authorization: 'Bearer ' + token.access } });
+  if (res.status === 429) return Math.min(300, +res.headers.get('Retry-After') || 30) * 1000;
+  if (res.status === 401) { store.set('token', { ...token, until: 0 }); return 1000; }
+  if (res.status === 403) { note('Spotify refused. The developer app needs an active Premium account, and your account must be added under User Management.', true); return 60000; }
+  if (res.status !== 200 && res.status !== 204) return 15000;
+  const now = res.status === 200 ? await res.json().catch(() => null) : null, item = now && now.item;
+  const playing = !!(item && now.is_playing);
+ 
+  if (item) {
+    const images = (item.album || item.show || item).images || [];
+    const image = [...images].sort((a, b) => a.width - b.width).find(i => i.width >= 240) || images[0];
+    const by = item.artists ? item.artists.map(a => a.name).join(', ') : item.show ? item.show.name : '';
+    if (image && image.url !== sentCover) {
+      note(`Making a CD of ${item.album ? item.album.name : item.name}…`);
+      const bytes = coverFile(await loadCover(image.url));
+      if (sending || !connected) return 1000;
+      coverBusy = true;
+      cancelled = false;
+      try { await sendFile(bytes, '', 1); sentCover = image.url; coverFails = 0; }
+      catch (e) {
+        if (++coverFails >= 3) { note('This cover could not be sent. Is the newest BuddyScreen sketch on the board?', true); return 60000; }
+        return 4000;
+      } finally { coverBusy = false; }
+    }
+    note(`${playing ? 'Playing' : 'Paused'}: ${item.name}${by ? ' by ' + by : ''}`);
+  } else note('Nothing is playing on Spotify.');
+ 
+  if (playing !== sentState && !sending && connected) { await command(0x09, playing ? 1 : 0); sentState = playing; }
+  return playing ? 3000 : 5000;
+}
+ 
+async function musicLoop() {
+  let wait = 5000;
+  try { wait = await checkMusic(); }
+  catch (e) {
+    if (e.login) { store.set('token', null); note('Spotify needs you to log in again.', true); musicButtons(); }
+    else wait = 10000;                                  // usually just a lost internet connection
+  }
+  musicTimer = setTimeout(musicLoop, wait);
+}
+function musicSoon() { if (!coverBusy) { clearTimeout(musicTimer); musicTimer = setTimeout(musicLoop, 300); } }
+ 
+$('spotify').onclick = () => spotifyLogin().catch(e => note(e.message, true));
+$('forget').onclick = spotifyLogout;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) musicSoon(); });
+finishLogin().finally(() => { musicButtons(); musicLoop(); });
+ 
 $('connect').onclick = connect;
 $('send').onclick = sendAll;
 $('cancel').onclick = () => { cancelled = true; if (transfer) transfer.wake(); };
@@ -535,9 +726,10 @@ addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add(
 addEventListener('dragleave', () => $('drop').classList.remove('over'));
 addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); if (!sending && e.dataTransfer.files.length) choose(e.dataTransfer.files); });
 if (onPhone) $('hint').textContent = 'Choose photos or GIFs';
-$('version').textContent = 'Version 2, ' + (getBluetooth() ? 'Bluetooth available' : 'no Bluetooth in this browser');
+$('version').textContent = 'Version 3, ' + (getBluetooth() ? 'Bluetooth available' : 'no Bluetooth in this browser');
 refresh();
 })();
 </script>
 </body>
 </html>
+ 
