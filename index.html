@@ -41,6 +41,7 @@
   #setup label { display:block; margin-bottom:6px; }
   #setup input { width:100%; font:inherit; padding:11px 12px; border-radius:12px; border:1px solid var(--line); background:#05070f; color:var(--text); }
   #setup input:focus-visible { outline:3px solid var(--amber); outline-offset:2px; }
+  #controls button { padding-left:8px; padding-right:8px; }
   #space { color:var(--dim); margin:0; }
 </style>
 </head>
@@ -70,6 +71,11 @@
   <div id="setup" hidden>
     <label for="cid">Client ID from your Spotify developer app</label>
     <input id="cid" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64">
+  </div>
+  <div id="controls" hidden>
+    <div class="row"><button id="back">Previous</button><button id="toggle" class="main">Play</button><button id="next">Next</button></div>
+    <div class="row"><button id="quieter">Volume −</button><button id="louder">Volume +</button></div>
+    <div class="row"><button id="shuffle" aria-pressed="false">Shuffle: off</button><button id="repeat">Repeat: off</button></div>
   </div>
   <div class="row"><button id="spotify">Log in to Spotify</button><button id="forget" hidden>Log out</button></div>
  
@@ -355,7 +361,8 @@ function setMode(m) {
 const writeSure = (chr, v) => chr.writeValueWithResponse ? chr.writeValueWithResponse(v) : chr.writeValue(v);
 const writeFast = (chr, v) => chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(v) : chr.writeValue(v);
 const listen = (target, name, fn) => { if (target.addEventListener) target.addEventListener(name, fn); else target['on' + name] = fn; };
-const command = (id, ...bytes) => writeSure(cmdChr, new Uint8Array([id, ...bytes]));
+let lastCommand = Promise.resolve();                // one at a time, or some browsers refuse
+const command = (id, ...bytes) => lastCommand = lastCommand.catch(() => {}).then(() => writeSure(cmdChr, new Uint8Array([id, ...bytes])));
 const le16 = n => [n & 255, n >> 8 & 255];
 const le32 = n => [...le16(n), ...le16(n >>> 16)];
  
@@ -369,6 +376,8 @@ function onEvent(e) {
   } else if (type === 0x82 && transfer) {
     transfer.result = { code: v.getUint8(1), id: v.getUint16(2, true) };
     transfer.wake();
+  } else if (type === 0x85) {                           // someone touched the CD
+    control([, 'back', 'play', 'pause', 'next', 'louder', 'quieter', 'shuffle'][v.getUint8(1)], true);
   } else if (type === 0x84) {
     incoming.push({ id: v.getUint16(1, true), frames: v.getUint16(3, true), size: v.getUint32(5, true) });
   } else if (type === 0x83) {
@@ -554,12 +563,19 @@ const store = {
 };
 let coverBusy = false, sentCover = null, sentState = null, musicTimer = 0, coverFails = 0;
  
+// Logins from before the song controls existed can only look at what is playing.
+const SCOPES = 'user-read-currently-playing user-read-playback-state user-modify-playback-state';
+const canControl = () => { const t = store.get('token'); return !!t && /user-modify-playback-state/.test(t.scope || ''); };
+let player = {}, controls = 0, controlQueue = Promise.resolve();   // player = what Spotify last told us
+ 
 const note = (text, bad) => { $('music').textContent = text; $('music').classList.toggle('bad', !!bad); };
 const base64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
  
 function musicButtons() {
   const token = store.get('token');
-  $('spotify').hidden = !!token;
+  $('spotify').hidden = !!token && canControl();
+  $('spotify').textContent = token ? 'Turn on song controls' : 'Log in to Spotify';
+  $('controls').hidden = !canControl();
   $('forget').hidden = !token;
   $('setup').hidden = !!token || !!store.get('client');
   if (window.buddyBluetooth) {                          // the installed app cannot do the login yet
@@ -579,7 +595,7 @@ async function spotifyLogin() {
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(48))), state = base64url(crypto.getRandomValues(new Uint8Array(12)));
   store.set('login', { verifier, state });
   const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  location.href = AUTH + '/authorize?' + new URLSearchParams({ client_id: id, response_type: 'code', redirect_uri: redirectUri, scope: 'user-read-currently-playing', state, code_challenge_method: 'S256', code_challenge: challenge });
+  location.href = AUTH + '/authorize?' + new URLSearchParams({ client_id: id, response_type: 'code', redirect_uri: redirectUri, scope: SCOPES, state, code_challenge_method: 'S256', code_challenge: challenge });
 }
  
 async function askToken(fields) {
@@ -587,7 +603,7 @@ async function askToken(fields) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error_description || data.error || 'Spotify said no.'), { login: res.status === 400 || res.status === 401 });
   const old = store.get('token') || {};
-  store.set('token', { access: data.access_token, refresh: data.refresh_token || old.refresh, until: Date.now() + (data.expires_in - 60) * 1000 });
+  store.set('token', { access: data.access_token, refresh: data.refresh_token || old.refresh, scope: data.scope || (fields.code ? SCOPES : old.scope), until: Date.now() + (data.expires_in - 60) * 1000 });
 }
  
 // Spotify sends people back here with a code in the address.
@@ -613,6 +629,7 @@ function spotifyLogout() {
   sentCover = null;
   if (connected) command(0x09, 0).catch(() => {});
   sentState = null;
+  player = {};
   note('Logged out of Spotify.');
   musicButtons();
 }
@@ -663,55 +680,152 @@ function loadCover(url) {
   });
 }
  
+async function spotify(method, path) {
+  let token = store.get('token');
+  if (Date.now() > token.until) { await askToken({ grant_type: 'refresh_token', refresh_token: token.refresh }); token = store.get('token'); }
+  return fetch('https://api.spotify.com/v1/me/player' + path, { method, headers: { Authorization: 'Bearer ' + token.access } });
+}
+ 
+function showControls() {
+  $('toggle').textContent = player.playing ? 'Pause' : 'Play';
+  $('shuffle').textContent = 'Shuffle: ' + (player.shuffle ? 'on' : 'off');
+  $('shuffle').setAttribute('aria-pressed', !!player.shuffle);
+  $('repeat').textContent = 'Repeat: ' + ({ context: 'all', track: 'song' }[player.repeat] || 'off');
+}
+ 
+// Tells Buddy how a touch on the CD went. 1 = volume, 2 = shuffle, 3 = it did not work.
+async function answer(kind, value) {
+  for (let i = 0; transfer && i < 60; i++) await sleep(50);      // never talk over a cover or photo
+  if (connected && !transfer) await command(0x0A, kind, value).catch(() => {});
+}
+ 
+// Presses are done one after another, so quick taps are not lost.
+function control(action, fromBuddy) {
+  if (!action) return;
+  controlQueue = controlQueue.then(() => doControl(action, fromBuddy)).catch(e => {
+    if (e.login) { store.set('token', null); musicButtons(); }
+    controlFailed(e.login ? 'Spotify needs you to log in again.' : 'Could not reach Spotify. Check your internet connection.', fromBuddy);
+  });
+}
+function controlFailed(text, fromBuddy) {
+  note(text, true);
+  holdNote = Date.now() + 6000;
+  sentState = null;                                     // Buddy may have guessed wrong, so tell it again
+  if (fromBuddy) answer(3, 0);
+}
+let holdNote = 0;                                       // keeps a problem readable for a moment
+ 
+async function doControl(action, fromBuddy) {
+  if (!store.get('token')) return controlFailed('Log in to Spotify first.', fromBuddy);
+  if (!canControl()) return controlFailed('Press “Turn on song controls” below to allow this.', fromBuddy);
+  controls++;
+  let method = 'PUT', path, after = () => {};
+  const volume = Math.max(0, Math.min(100, (player.volume == null ? 50 : player.volume) + (action === 'louder' ? 10 : -10)));
+  const repeat = { off: 'context', context: 'track', track: 'off' }[player.repeat || 'off'];
+  if (action === 'toggle') action = player.playing ? 'pause' : 'play';
+  if (action === 'back' || action === 'next') {
+    method = 'POST';
+    path = action === 'back' ? '/previous' : '/next';
+  } else if (action === 'play' || action === 'pause') {
+    path = '/' + action;
+    after = () => { player.playing = action === 'play'; if (fromBuddy) sentState = player.playing; };
+  } else if (action === 'louder' || action === 'quieter') {
+    if (player.canVolume === false) return controlFailed(`Spotify does not let other apps change the volume on ${player.device || 'this device'}. Use its own volume buttons.`, fromBuddy);
+    path = '/volume?volume_percent=' + volume;
+    after = () => { player.volume = volume; if (fromBuddy) answer(1, volume); };
+  } else if (action === 'shuffle') {
+    const on = !player.shuffle;
+    path = '/shuffle?state=' + on;
+    after = () => { player.shuffle = on; if (fromBuddy) answer(2, on ? 1 : 0); };
+  } else {
+    path = '/repeat?state=' + repeat;
+    after = () => { player.repeat = repeat; };
+  }
+ 
+  let res = await spotify(method, path);
+  if (res.status === 401) { store.set('token', { ...store.get('token'), until: 0 }); res = await spotify(method, path); }
+  controls++;                                           // anything Spotify said before now is out of date
+  if (!res.ok) {
+    const why = (((await res.json().catch(() => ({}))) || {}).error) || {};
+    const restricted = res.status === 403 && !/PREMIUM/.test(why.reason || '') && !/premium/i.test(why.message || '');
+    // already playing or paused is fine, and so is no earlier song: start this one again
+    if (restricted && (action === 'play' || action === 'pause')) after();
+    else if (restricted && action === 'back' && (await spotify('PUT', '/seek?position_ms=0')).ok) { /* restarted */ }
+    else return controlFailed(
+      res.status === 404 ? 'Open Spotify on your phone or computer and play a song there first.'
+      : res.status === 429 ? 'Too many presses. Wait a moment and try again.'
+      : res.status === 403 && !restricted ? 'Spotify only allows song controls on Premium accounts.'
+      : `Spotify would not do that right now${why.message ? ` (${why.message})` : ''}.`, fromBuddy);
+  } else after();
+  holdNote = 0;
+  showControls();
+  if (method === 'POST' && coverBusy) { cancelled = true; if (transfer) transfer.wake(); }  // that cover is already out of date
+  await sleep(350);                                     // Spotify needs a moment before it reports the change
+  musicSoon();
+}
+ 
 // Looks at what is playing and passes it on. Returns how long to wait before looking again.
 async function checkMusic() {
-  let token = store.get('token');
-  if (!token || !connected || sending || document.hidden) return 3000;
-  if (Date.now() > token.until) { await askToken({ grant_type: 'refresh_token', refresh_token: token.refresh }); token = store.get('token'); }
-  const res = await fetch('https://api.spotify.com/v1/me/player/currently-playing?additional_types=track,episode', { headers: { Authorization: 'Bearer ' + token.access } });
+  const token = store.get('token');
+  if (!token || sending || (!connected && document.hidden)) return 3000;
+  const seen = controls;
+  const res = await spotify('GET', (canControl() ? '' : '/currently-playing') + '?additional_types=track,episode');
   if (res.status === 429) return Math.min(300, +res.headers.get('Retry-After') || 30) * 1000;
-  if (res.status === 401) { store.set('token', { ...token, until: 0 }); return 1000; }
+  if (res.status === 401) { store.set('token', { ...store.get('token'), until: 0 }); return 1000; }
   if (res.status === 403) { note('Spotify refused. The developer app needs an active Premium account, and your account must be added under User Management.', true); return 60000; }
   if (res.status !== 200 && res.status !== 204) return 15000;
   const now = res.status === 200 ? await res.json().catch(() => null) : null, item = now && now.item;
-  const playing = !!(item && now.is_playing);
+  if (seen !== controls) return 600;                    // a button was pressed meanwhile, so look again
+  const playing = !!(now && now.is_playing), device = now && now.device || {};
+  player = { playing, volume: device.volume_percent, canVolume: device.supports_volume, device: device.name, shuffle: !!(now && now.shuffle_state), repeat: now && now.repeat_state || 'off' };
+  showControls();
+  const tell = text => { if (Date.now() > holdNote) note(text); };
+ 
+  if (connected && playing !== sentState && !sending) { await command(0x09, playing ? 1 : 0); sentState = playing; }
  
   if (item) {
     const images = (item.album || item.show || item).images || [];
     const image = [...images].sort((a, b) => a.width - b.width).find(i => i.width >= 240) || images[0];
     const by = item.artists ? item.artists.map(a => a.name).join(', ') : item.show ? item.show.name : '';
-    if (image && image.url !== sentCover) {
-      note(`Making a CD of ${item.album ? item.album.name : item.name}…`);
+    tell(`${playing ? 'Playing' : 'Paused'}: ${item.name}${by ? ' by ' + by : ''}`);
+    if (connected && image && image.url !== sentCover) {
       const bytes = coverFile(await loadCover(image.url));
-      if (sending || !connected) return 1000;
+      if (sending || !connected || seen !== controls) return 600;
       coverBusy = true;
       cancelled = false;
       try { await sendFile(bytes, '', 1); sentCover = image.url; coverFails = 0; }
       catch (e) {
+        if (e.message === 'Cancelled.') return 300;
         if (++coverFails >= 3) { note('This cover could not be sent. Is the newest BuddyScreen sketch on the board?', true); return 60000; }
         return 4000;
       } finally { coverBusy = false; }
     }
-    note(`${playing ? 'Playing' : 'Paused'}: ${item.name}${by ? ' by ' + by : ''}`);
-  } else note('Nothing is playing on Spotify.');
- 
-  if (playing !== sentState && !sending && connected) { await command(0x09, playing ? 1 : 0); sentState = playing; }
+  } else tell(playing ? 'Playing on Spotify.' : 'Nothing is playing on Spotify.');
   return playing ? 3000 : 5000;
 }
  
+let musicRunning = false, musicAgain = false;
 async function musicLoop() {
   let wait = 5000;
+  musicRunning = true;
+  musicAgain = false;
   try { wait = await checkMusic(); }
   catch (e) {
     if (e.login) { store.set('token', null); note('Spotify needs you to log in again.', true); musicButtons(); }
     else wait = 10000;                                  // usually just a lost internet connection
   }
-  musicTimer = setTimeout(musicLoop, wait);
+  musicRunning = false;
+  musicTimer = setTimeout(musicLoop, musicAgain ? 100 : wait);
 }
-function musicSoon() { if (!coverBusy) { clearTimeout(musicTimer); musicTimer = setTimeout(musicLoop, 300); } }
+function musicSoon() {
+  if (musicRunning) { musicAgain = true; return; }
+  clearTimeout(musicTimer);
+  musicTimer = setTimeout(musicLoop, 200);
+}
  
 $('spotify').onclick = () => spotifyLogin().catch(e => note(e.message, true));
 $('forget').onclick = spotifyLogout;
+for (const id of ['back', 'toggle', 'next', 'quieter', 'louder', 'shuffle', 'repeat']) $(id).onclick = () => control(id);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) musicSoon(); });
 finishLogin().finally(() => { musicButtons(); musicLoop(); });
  
@@ -726,7 +840,7 @@ addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add(
 addEventListener('dragleave', () => $('drop').classList.remove('over'));
 addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('over'); if (!sending && e.dataTransfer.files.length) choose(e.dataTransfer.files); });
 if (onPhone) $('hint').textContent = 'Choose photos or GIFs';
-$('version').textContent = 'Version 3, ' + (getBluetooth() ? 'Bluetooth available' : 'no Bluetooth in this browser');
+$('version').textContent = 'Version 4, ' + (getBluetooth() ? 'Bluetooth available' : 'no Bluetooth in this browser');
 refresh();
 })();
 </script>
